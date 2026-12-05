@@ -1,208 +1,221 @@
-// Undervisited Radar — rank the next Roblox breakout (make.fun).
+// Undervisited Radar — rank the Roblox games most likely to break out.
 //
-// Reads one snapshot from /input/<id>.in and writes {"ranked": [...]} to
-// /output/<id>.out: the eligible games (under 25,000 total visits) most likely
-// to pass 100,000 visits within the 30 days after the snapshot, likeliest first.
-// Run as: node main.ts   (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR stand in for
-// /input and /output outside the sandbox; --input/--output also work.)
+// Reads one snapshot JSON per input file and writes {"ranked": [...]} per
+// output file: the eligible games (under 25,000 total visits) most likely to
+// reach 100,000 visits within the 30 days after the snapshot, likeliest
+// first, at most 10 picks. Node.js, no dependencies, fully deterministic.
 //
-// Method (fitted on the kit's 12 public practice snapshots; see README.md):
-//   1. For each game, fit a robust log-linear trend to its daily visits
-//      (nonzero days only, spike days dropped by iterative residual filtering).
-//      The fitted level at the last day and the fitted daily growth rate are
-//      what matter — a single spike day or a flat launch plateau must not
-//      masquerade as growth.
-//   2. Project the next 30 days from that trend (growth capped at +10%/day,
-//      decaying 3% a day — growth in the simulation does not last forever),
-//      and multiply by a staying-power factor from the favorites ratio and
-//      the average session length, the two signals the brief says show
-//      staying power.
-//   3. Read the week's type off the platform itself: the median trend slope
-//      of the established games (>= 25,000 visits) separates viral weeks
-//      (drift ~+0.027, 11-18 breakouts) from normal (~0, 4-8), quiet
-//      (~-0.01, 2-4) and no-breakout weeks (~-0.024, none). The pick count
-//      follows the week type, because the score's denominator grows with the
-//      list length: 10 picks in a viral week, 6 in a normal week, 3 in a
-//      quiet week, and an empty list when the week looks like nothing breaks
-//      out (an empty list scores 1 there, any pick scores 0).
-//   4. Only picks whose projected total reaches 70% of the 100k line are
+// Method:
+//   1. Robust log-linear trend per game over its daily visits (nonzero days
+//      only, spike days dropped by iterative residual filtering).
+//   2. 30-day projection from the fitted level, growth capped at +10%/day
+//      (floor -2%/day) and decaying 3% a day, times a staying-power factor
+//      from the favorites ratio and the average session length.
+//   3. Week-type detection from the median trend slope of the established
+//      games (>= 25,000 visits): viral weeks get 10 picks, normal 6, quiet
+//      3, and a week that looks like nothing breaks out gets an empty list.
+//   4. Only games whose projected total reaches 70% of the 100k line are
 //      listed at all.
-//
-// Deterministic: fixed sort orders, no Date.now(), no randomness, no network.
-// Two runs on the same input produce byte-identical outputs.
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { join, basename } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const ELIGIBLE_MAX_VISITS = 25000;
+const BREAKOUT_LINE = 100000;
+const MIN_SCORE = 0.7; // projected total must reach 70% of the 100k line
+const MAX_PICKS = 10;
+const PROJECTION_DAYS = 30;
+const GROWTH_CAP = 0.1;
+const GROWTH_FLOOR = -0.02;
+const GROWTH_DECAY = 0.97;
+const MIN_TREND_POINTS = 3; // nonzero days needed before a slope is fitted
+const RESIDUAL_LIMIT = 0.5; // log-space residual above which a day is dropped
+
+// Week-type boundaries on the median established-game slope, taken as the
+// midpoints between the clusters the practice snapshots show:
+//   viral ~+0.026, normal ~0.000, quiet ~-0.011, no-breakout ~-0.024.
+const VIRAL_MIN_SLOPE = 0.014;
+const NORMAL_MIN_SLOPE = -0.0017;
+const QUIET_MIN_SLOPE = -0.0177;
 
 interface Game {
   id: string;
-  name: string;
-  creator: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
-  days_since_release: number;
   daily_visits: number[];
 }
 
-interface Snapshot {
-  snapshot_date: string;
-  games: Game[];
+interface ScoredGame {
+  id: string;
+  score: number;
+  visits: number;
 }
 
-// --- CLI / env ---------------------------------------------------------------
-
-function arg(name: string, fallback: string): string {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1] as string;
-  const eq = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return eq === undefined ? fallback : eq.slice(name.length + 3);
-}
-
-const INPUT_DIR = arg("input", process.env.MAKEFUN_INPUT_DIR ?? "/input");
-const OUTPUT_DIR = arg("output", process.env.MAKEFUN_OUTPUT_DIR ?? "/output");
-
-// --- model constants (fitted on the 12 public practice snapshots) ------------
-const SLOPE_CAP = 0.1; // fastest sustained daily growth we believe
-const SLOPE_FLOOR = -0.02;
-const DECAY = 0.97; // daily growth decays 3% a day over the 30-day window
-const MIN_SCORE = 0.7; // projected total must reach 70% of the 100k line
-const ELIGIBLE_MAX = 25000;
-const BREAKOUT_LINE = 100000;
-
-// --- robust log-linear trend -------------------------------------------------
-
-interface Fit {
-  slope: number;
-  level: number; // fitted daily visits at the last day of the window
-  npts: number;
-}
-
-function ols(pts: Array<[number, number]>): { slope: number; intercept: number } {
-  const n = pts.length;
+// Ordinary least squares for y = a + b*x. Returns the intercept and slope.
+function ols(xs: number[], ys: number[]): { a: number; b: number } {
+  const n = xs.length;
   let sx = 0;
   let sy = 0;
-  for (const [x, y] of pts) {
-    sx += x;
-    sy += y;
+  for (let i = 0; i < n; i++) {
+    sx += xs[i];
+    sy += ys[i];
   }
-  const xm = sx / n;
-  const ym = sy / n;
-  let den = 0;
-  let num = 0;
-  for (const [x, y] of pts) {
-    den += (x - xm) * (x - xm);
-    num += (x - xm) * (y - ym);
+  const mx = sx / n;
+  const my = sy / n;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - mx;
+    sxx += dx * dx;
+    sxy += dx * (ys[i] - my);
   }
-  const slope = den === 0 ? 0 : num / den;
-  return { slope, intercept: ym - slope * xm };
+  const b = sxx === 0 ? 0 : sxy / sxx;
+  return { a: my - b * mx, b };
 }
 
-function robustFit(daily: number[]): Fit {
-  let pts: Array<[number, number]> = [];
-  for (let i = 0; i < daily.length; i++) {
-    const v = daily[i] as number;
-    if (v > 0) pts.push([i, Math.log(v + 1)]);
-  }
-  if (pts.length < 3) {
-    let mx = 0;
-    for (const v of daily) if (v > mx) mx = v;
-    return { slope: 0, level: mx, npts: pts.length };
-  }
-  for (let iter = 0; iter < 3; iter++) {
-    const { slope, intercept } = ols(pts);
-    const resid = pts.map(([x, y]) => Math.abs(y - (intercept + slope * x)));
-    const mean = resid.reduce((a, b) => a + b, 0) / resid.length;
-    let variance = 0;
-    for (const r of resid) variance += (r - mean) * (r - mean);
-    const sd = Math.sqrt(variance / resid.length);
-    const limit = Math.max(0.35, 2 * sd);
-    const kept = pts.filter((_, i) => (resid[i] as number) <= limit);
-    if (kept.length >= 3 && kept.length < pts.length) {
-      pts = kept;
-    } else {
-      break;
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((p, q) => p - q);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+// Fit log(daily visits) against day, using nonzero days only. A game with
+// fewer than three nonzero days carries no evidence of growth: it is
+// projected flat from its geometric-mean level, so a two-day launch burst
+// cannot masquerade as a trend. Otherwise, one-day spikes (and flat launch
+// plateaus) are dropped by iterative residual filtering: refit, and while
+// the worst residual is larger than 0.5 in log space (about a 65% deviation
+// from the trend), drop that day and fit again, keeping at least 3 points.
+// Returns the fitted level on the last day and the fitted daily growth.
+function fitTrend(daily: number[]): { level: number; slope: number } {
+  const n = daily.length;
+  let xs: number[] = [];
+  let ys: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (daily[i] > 0) {
+      xs.push(i);
+      ys.push(Math.log(daily[i]));
     }
   }
-  const { slope, intercept } = ols(pts);
-  const last = daily.length - 1;
-  return { slope, level: Math.exp(intercept + slope * last), npts: pts.length };
+  if (xs.length === 0) return { level: 0, slope: 0 };
+  if (xs.length < MIN_TREND_POINTS) {
+    const meanLog = ys.reduce((sum, y) => sum + y, 0) / ys.length;
+    return { level: Math.exp(meanLog), slope: 0 };
+  }
+
+  for (let round = 0; round < 4 && xs.length > MIN_TREND_POINTS; round++) {
+    const { a, b } = ols(xs, ys);
+    let worst = -1;
+    let worstAbs = -1;
+    for (let i = 0; i < xs.length; i++) {
+      const absRes = Math.abs(ys[i] - (a + b * xs[i]));
+      if (absRes > worstAbs) {
+        worstAbs = absRes;
+        worst = i;
+      }
+    }
+    if (worst < 0 || worstAbs <= RESIDUAL_LIMIT) break;
+    xs.splice(worst, 1);
+    ys.splice(worst, 1);
+  }
+
+  const { a, b } = ols(xs, ys);
+  return { level: Math.exp(a + b * (n - 1)), slope: b };
 }
 
-// --- scoring -----------------------------------------------------------------
-
-function scoreGame(g: Game, fit: Fit): number {
-  const slope = Math.max(SLOPE_FLOOR, Math.min(SLOPE_CAP, fit.slope));
-  const fav = g.favorites / Math.max(1, g.visits);
-  const q =
-    (0.6 + 0.9 * (Math.min(fav, 0.15) / 0.15)) *
-    (0.7 + 0.5 * (Math.min(g.avg_session_min, 25) / 25));
-  let proj = 0;
-  let lv = fit.level;
-  for (let t = 0; t < 30; t++) {
-    lv *= 1 + slope * Math.pow(DECAY, t);
-    proj += lv;
+// Projected visits over the next 30 days: start from the fitted level and
+// compound the fitted growth, capped and floored, decaying 3% a day.
+function project30Days(level: number, slope: number): number {
+  let growth = Math.min(GROWTH_CAP, Math.max(GROWTH_FLOOR, slope));
+  let today = level;
+  let total = 0;
+  for (let day = 0; day < PROJECTION_DAYS; day++) {
+    today *= 1 + growth;
+    total += today;
+    growth *= GROWTH_DECAY;
   }
-  return ((g.visits + proj) * q) / BREAKOUT_LINE;
+  return total;
 }
 
-function pickCount(drift: number): number {
-  if (drift < -0.02) return 0; // nothing-breaks-out week: empty list scores 1
-  if (drift > 0.02) return 10; // viral week
-  if (drift > -0.004) return 6; // normal week
-  return 3; // quiet week
+// Staying power: favorites ratio (capped at 15%) and session length
+// (capped at 25 minutes), each scaled into a factor.
+function stayingPower(game: Game): number {
+  const favRatio = game.visits > 0 ? game.favorites / game.visits : 0;
+  const favPart = 0.6 + (0.9 * Math.min(favRatio, 0.15)) / 0.15;
+  const sessPart =
+    0.7 + (0.5 * Math.min(game.avg_session_min, 25)) / 25;
+  return favPart * sessPart;
 }
 
-function rank(snapshot: Snapshot): string[] {
-  const fits = new Map<string, Fit>();
-  const drifts: number[] = [];
-  for (const g of snapshot.games) {
-    const f = robustFit(g.daily_visits);
-    fits.set(g.id, f);
-    if (g.visits >= ELIGIBLE_MAX) drifts.push(f.slope);
-  }
-  drifts.sort((a, b) => a - b);
-  const drift = drifts.length === 0 ? 0 : (drifts[Math.floor(drifts.length / 2)] as number);
-
-  const scored: Array<{ id: string; score: number }> = [];
-  for (const g of snapshot.games) {
-    if (g.visits >= ELIGIBLE_MAX) continue;
-    const f = fits.get(g.id) as Fit;
-    scored.push({ id: g.id, score: scoreGame(g, f) });
-  }
-  scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-
-  const n = pickCount(drift);
-  if (n === 0 || scored.length === 0 || (scored[0] as { score: number }).score < MIN_SCORE) {
-    return [];
-  }
-  const picks: string[] = [];
-  for (let i = 0; i < Math.min(n, scored.length); i++) {
-    const s = scored[i] as { id: string; score: number };
-    if (s.score < MIN_SCORE) break;
-    picks.push(s.id);
-  }
-  return picks;
+function scoreGame(game: Game): number {
+  const { level, slope } = fitTrend(game.daily_visits);
+  const projected = project30Days(level, slope);
+  const total = game.visits + projected;
+  return (total * stayingPower(game)) / BREAKOUT_LINE;
 }
 
-// --- driver ------------------------------------------------------------------
+function pickCountForWeek(games: Game[]): number {
+  const established = games.filter((g) => g.visits >= ELIGIBLE_MAX_VISITS);
+  if (established.length === 0) return 6; // no platform signal: normal
+  const slopes = established.map((g) => fitTrend(g.daily_visits).slope);
+  const med = median(slopes);
+  if (med >= VIRAL_MIN_SLOPE) return 10;
+  if (med >= NORMAL_MIN_SLOPE) return 6;
+  if (med >= QUIET_MIN_SLOPE) return 3;
+  return 0;
+}
+
+function rankSnapshot(snapshot: { games: Game[] }): string[] {
+  const games = snapshot.games ?? [];
+  const maxPicks = pickCountForWeek(games);
+  if (maxPicks === 0) return [];
+  const scored: ScoredGame[] = [];
+  for (const game of games) {
+    if (game.visits >= ELIGIBLE_MAX_VISITS) continue;
+    const score = scoreGame(game);
+    if (score >= MIN_SCORE) {
+      scored.push({ id: game.id, score, visits: game.visits });
+    }
+  }
+  scored.sort((p, q) => {
+    if (q.score !== p.score) return q.score - p.score;
+    if (q.visits !== p.visits) return q.visits - p.visits;
+    return p.id < q.id ? -1 : p.id > q.id ? 1 : 0;
+  });
+  return scored.slice(0, maxPicks).map((g) => g.id);
+}
+
+function argValue(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length
+    ? process.argv[idx + 1]
+    : undefined;
+}
 
 function main(): void {
-  let files: string[];
-  if (existsSync(INPUT_DIR) && INPUT_DIR.endsWith(".in")) {
-    files = [INPUT_DIR];
-  } else {
-    files = readdirSync(INPUT_DIR)
-      .filter((f) => f.endsWith(".in"))
-      .sort()
-      .map((f) => join(INPUT_DIR, f));
-  }
-  mkdirSync(OUTPUT_DIR, { recursive: true });
+  const inputDir =
+    argValue("--input") ?? process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir =
+    argValue("--output") ?? process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  mkdirSync(outputDir, { recursive: true });
+
+  const files = readdirSync(inputDir)
+    .filter((f) => f.endsWith(".in"))
+    .sort();
   for (const file of files) {
-    const id = basename(file).replace(/\.in$/, "");
-    const snapshot = JSON.parse(readFileSync(file, "utf8")) as Snapshot;
-    const ranked = rank(snapshot);
-    writeFileSync(join(OUTPUT_DIR, `${id}.out`), JSON.stringify({ ranked }) + "\n");
+    const id = file.slice(0, -3);
+    const raw = readFileSync(join(inputDir, file), "utf8");
+    const snapshot = JSON.parse(raw) as { games: Game[] };
+    const ranked = rankSnapshot(snapshot);
+    writeFileSync(
+      join(outputDir, `${id}.out`),
+      JSON.stringify({ ranked }) + "\n",
+      "utf8",
+    );
   }
 }
 
